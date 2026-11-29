@@ -12,6 +12,225 @@
   var BIZ_WA = "972542426661";
   var MAX_FILE = 300 * 1024 * 1024; // עד 300MB - כמו טופס הסקר
 
+  // מקור ההגעה (29.11.2026): מאיפה הגולש הגיע לאתר - מודעה, חיפוש,
+  // אתר אחר או כניסה ישירה. נקבע לפי הסדר: תוויות utm בכתובת, מזהי
+  // קליק שהפלטפורמות מוסיפות לבד (גוגל, צ'אט ג'יפיטי, מטא), מנוע
+  // חיפוש, אתר מפנה, ובסוף כניסה ישירה. נשמר ב-cookie ל-30 יום:
+  // המקור האחרון גובר, וכניסה ישירה לא דורסת מקור קודם. נשלח עם
+  // הטופס אל newLead. כל כשל כאן נבלע - הטופס והוואטסאפ ממשיכים
+  // לעבוד בדיוק כמו קודם.
+  var SRC_COOKIE = "nimni_utm";
+  var SRC_DAYS = 30;
+  var UTM_KEYS = ["source", "medium", "campaign", "content", "term"];
+  // מזהי הקליק והפרמטרים שנשמרים גולמיים, כפי שהגיעו
+  var CLICK_KEYS = ["gclid", "gbraid", "wbraid", "gad_source",
+    "gad_campaignid", "fbclid", "oppref", "olref", "utm_id"];
+
+  function cut(v, max) {
+    return String(v == null ? "" : v).slice(0, max);
+  }
+
+  // הפרמטרים שבכתובת: שמות באותיות קטנות, והמופע הראשון של כל שם
+  // (תווית שמופיעה פעמיים בכתובת נקראת פעם אחת)
+  function queryParams(search) {
+    var out = {};
+    var parts = String(search || "").replace(/^\?/, "").split("&");
+    for (var i = 0; i < parts.length; i++) {
+      var eq = parts[i].indexOf("=");
+      if (eq < 1) continue;
+      var k;
+      var v;
+      try {
+        k = decodeURIComponent(parts[i].slice(0, eq).replace(/\+/g, " "));
+        v = decodeURIComponent(parts[i].slice(eq + 1).replace(/\+/g, " "));
+      } catch (err) {
+        continue;
+      }
+      k = k.toLowerCase();
+      v = v.replace(/^\s+|\s+$/g, "");
+      if (v && !Object.prototype.hasOwnProperty.call(out, k)) out[k] = v;
+    }
+    return out;
+  }
+
+  // שם המארח של כתובת, בלי www. כניסה מאפליקציית אנדרואיד
+  // (android-app://com.openai.chatgpt/) מחזירה את שם החבילה
+  function hostOf(url) {
+    var m = /^[a-z][a-z0-9+.\-]*:\/\/([^\/?#:@]+)/i.exec(String(url || ""));
+    return m ? m[1].toLowerCase().replace(/^www\./, "") : "";
+  }
+
+  function ownHost() {
+    return String(window.location.hostname || "")
+      .toLowerCase().replace(/^www\./, "");
+  }
+
+  function searchEngine(host) {
+    if (/^(m\.)?google\.[a-z.]{2,6}$/.test(host) ||
+        host === "com.google.android.googlequicksearchbox") {
+      return "google";
+    }
+    if (/(^|\.)bing\.com$/.test(host)) return "bing";
+    if (/(^|\.)yahoo\.[a-z.]{2,6}$/.test(host)) return "yahoo";
+    if (/(^|\.)duckduckgo\.com$/.test(host)) return "duckduckgo";
+    return "";
+  }
+
+  function isChatGpt(host) {
+    return host === "chatgpt.com" || host === "chat.openai.com" ||
+      host === "com.openai.chatgpt";
+  }
+
+  // המקור של הכניסה הנוכחית. null = אין סימן חדש (ניווט בתוך האתר
+  // או כניסה ישירה), והמקור השמור נשאר בתוקף
+  function arrivalNow() {
+    var q = queryParams(window.location.search);
+    var t = {};
+    var i;
+    var hasUtm = false;
+    for (i = 0; i < UTM_KEYS.length; i++) {
+      var val = q["utm_" + UTM_KEYS[i]];
+      if (val) {
+        t[UTM_KEYS[i]] = cut(val, 150);
+        hasUtm = true;
+      }
+    }
+    var click = {};
+    var hasClick = false;
+    for (i = 0; i < CLICK_KEYS.length; i++) {
+      if (q[CLICK_KEYS[i]]) {
+        click[CLICK_KEYS[i]] = cut(q[CLICK_KEYS[i]], 200);
+        hasClick = true;
+      }
+    }
+    // מזהה קליק מעיד על הפלטפורמה גם כשאין תוויות
+    var byClick = null;
+    if (click.gclid || click.gbraid || click.wbraid || click.gad_source ||
+        click.gad_campaignid) {
+      byClick = ["google", "cpc"];
+    } else if (click.oppref || click.olref) {
+      byClick = ["chatgpt", "cpc"];
+    } else if (click.fbclid) {
+      byClick = ["meta", ""];
+    }
+    var ref = String(document.referrer || "");
+    var host = hostOf(ref);
+    var external = !!host && host !== ownHost();
+
+    if (hasUtm || byClick) {
+      // 1. תוויות בכתובת, כמו שהן. 2. מה שחסר בהן משלים מזהה הקליק
+      if (!t.source && byClick) {
+        t.source = byClick[0];
+        if (!t.medium && byClick[1]) t.medium = byClick[1];
+      }
+      if (!t.source && external) {
+        t.source = searchEngine(host) ||
+          (isChatGpt(host) ? "chatgpt.com" : cut(host, 150));
+      }
+    } else if (external) {
+      var engine = searchEngine(host);
+      if (engine) {
+        // 3. מנוע חיפוש
+        t.source = engine;
+        t.medium = "organic";
+      } else if (isChatGpt(host)) {
+        // 4. אתר מפנה. צ'אט ג'יפיטי (גם מהאפליקציה) מסומן אורגני
+        t.source = "chatgpt.com";
+        t.medium = "referral";
+        t.campaign = "gpt_organic";
+      } else {
+        t.source = cut(host, 150);
+        t.medium = "referral";
+      }
+    } else {
+      return null;
+    }
+    t.at = new Date().toISOString();
+    if (hasClick) t.click = click;
+    t.landing = cut(window.location.pathname || "/", 200);
+    if (external) t.referrer = cut(ref, 300);
+    return t;
+  }
+
+  function readArrival() {
+    try {
+      var m = new RegExp("(?:^|;\\s*)" + SRC_COOKIE + "=([^;]*)")
+        .exec(document.cookie || "");
+      if (!m) return null;
+      var o = JSON.parse(decodeURIComponent(m[1]));
+      return o && typeof o === "object" ? o : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function writeArrival(t) {
+    try {
+      var val = encodeURIComponent(JSON.stringify(t));
+      // cookie מוגבל ל-4KB: ערך ארוך מדי נשמר בלי הערכים הגולמיים
+      if (val.length > 3000) {
+        var slim = { at: t.at };
+        for (var i = 0; i < UTM_KEYS.length; i++) {
+          if (t[UTM_KEYS[i]]) slim[UTM_KEYS[i]] = t[UTM_KEYS[i]];
+        }
+        val = encodeURIComponent(JSON.stringify(slim));
+      }
+      var exp = new Date(Date.now() + SRC_DAYS * 864e5).toUTCString();
+      document.cookie = SRC_COOKIE + "=" + val + "; expires=" + exp +
+        "; path=/; SameSite=Lax" +
+        (window.location.protocol === "https:" ? "; Secure" : "");
+    } catch (err) {
+      /* בלי cookie המקור תקף לדף הנוכחי בלבד */
+    }
+  }
+
+  // המקור התקף לדף הזה: סימן חדש מהכניסה הנוכחית, ואם אין - השמור
+  var arrival = null;
+  try {
+    arrival = arrivalNow();
+    if (arrival) {
+      writeArrival(arrival);
+    } else {
+      arrival = readArrival();
+      if (!arrival) {
+        // 5. כניסה ישירה - רק כשאין מקור שמור
+        arrival = {
+          source: "direct",
+          medium: "direct",
+          at: new Date().toISOString(),
+          landing: cut(window.location.pathname || "/", 200),
+        };
+        writeArrival(arrival);
+      }
+    }
+  } catch (err) {
+    arrival = null;
+  }
+
+  // מה שנשלח עם הטופס: התוויות (utm) והערכים הגולמיים של הכניסה (touch)
+  function addArrival(payload) {
+    try {
+      if (!arrival) return;
+      var utm = {};
+      var n = 0;
+      for (var i = 0; i < UTM_KEYS.length; i++) {
+        if (arrival[UTM_KEYS[i]]) {
+          utm[UTM_KEYS[i]] = arrival[UTM_KEYS[i]];
+          n++;
+        }
+      }
+      if (n) payload.utm = utm;
+      var raw = {};
+      if (arrival.click) raw.click = arrival.click;
+      if (arrival.landing) raw.landing = arrival.landing;
+      if (arrival.referrer) raw.referrer = arrival.referrer;
+      if (arrival.at) raw.at = arrival.at;
+      payload.touch = raw;
+    } catch (err) {
+      /* הטופס נשלח גם בלי מקור */
+    }
+  }
+
   // חתימה נסתרת (26.09.2026): כל הודעת וואטסאפ שהאתר מכין מקבלת
   // בסופה תווים ברוחב אפס שהלקוח לא רואה - חתימה קבועה ואחריה
   // 4 תווים שמקודדים את הדף (0 = U+200B, 1 = U+200C). השרת מזהה
@@ -191,6 +410,8 @@
         source: "website1",
         pageId: pageId(),
       };
+      // מקור ההגעה: מאיזה ערוץ, קמפיין ומודעה הגולש הגיע
+      addArrival(payload);
 
       var filesEl = form.elements["file"];
       var files =
