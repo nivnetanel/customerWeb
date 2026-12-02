@@ -252,6 +252,91 @@
     return MARK_SIG + bits + "⁠";
   }
 
+  // מספר הלחיצה (02.12.2026): מי שלוחץ על כפתור וואטסאפ לא עובר דרך
+  // הטופס, ולכן המקור שלו נשלח לשרת בנפרד, ברגע הלחיצה, תחת מספר
+  // אקראי. אותו מספר נכנס לחתימה הנסתרת - 40 תווים אחרי תווי הדף
+  // (0 = U+200B, 1 = U+200C) ותו סוגר - וכשההודעה מגיעה השרת מחבר
+  // ביניהם. הטקסט שהלקוח רואה לא משתנה, וכל כשל כאן נבלע: הוואטסאפ
+  // נפתח בדיוק כמו קודם.
+  var CLICK_API =
+    "https://europe-west1-my-nimni.cloudfunctions.net/webClick?key=nimni2026lead";
+  var clickToken = "";
+  try {
+    var HEX = "0123456789abcdef";
+    var rnd = null;
+    if (window.crypto && window.crypto.getRandomValues) {
+      rnd = new Uint8Array(10);
+      window.crypto.getRandomValues(rnd);
+    }
+    for (var ti = 0; ti < 10; ti++) {
+      clickToken += HEX.charAt(
+        rnd ? rnd[ti] & 15 : Math.floor(Math.random() * 16));
+    }
+  } catch (err) {
+    clickToken = "";
+  }
+  function tokenMark() {
+    if (!/^[0-9a-f]{10}$/.test(clickToken)) return "";
+    var bits = "";
+    for (var i = 0; i < clickToken.length; i++) {
+      var n = parseInt(clickToken.charAt(i), 16);
+      for (var b = 3; b >= 0; b--) {
+        bits += (n >> b) & 1 ? "‌" : "​";
+      }
+    }
+    return bits + "⁠";
+  }
+
+  // הפתק לשרת: מספר הלחיצה, הדף והמקור. sendBeacon נשלח גם כשהדף
+  // מתחלף או נסגר מיד אחרי הלחיצה
+  function registerClick() {
+    try {
+      if (!arrival || !tokenMark()) return;
+      var note = { token: clickToken, pageId: pageId() };
+      addArrival(note);
+      var body = JSON.stringify(note);
+      if (typeof navigator !== "undefined" && navigator.sendBeacon &&
+          navigator.sendBeacon(CLICK_API, body)) {
+        return;
+      }
+      fetch(CLICK_API, {
+        method: "POST",
+        body: body,
+        keepalive: true,
+        mode: "no-cors",
+      }).catch(function () {});
+    } catch (err) {
+      /* הוואטסאפ נפתח גם בלי הפתק */
+    }
+  }
+
+  // כל לחיצה על קישור וואטסאפ בדף (גם לחיצה אמצעית ותפריט "פתח
+  // בכרטיסייה חדשה"), כולל כפתור "המשך בוואטסאפ" שנוצר אחרי הטופס
+  function isWhatsappLink(el) {
+    for (var n = el, hops = 0; n && hops < 8; n = n.parentNode, hops++) {
+      if (n.tagName === "A") {
+        var href = (n.getAttribute && n.getAttribute("href")) || "";
+        return href.indexOf("wa.me/") !== -1 ||
+          href.indexOf("api.whatsapp.com/send") !== -1;
+      }
+    }
+    return false;
+  }
+  function onLinkPress(e) {
+    try {
+      if (isWhatsappLink(e.target)) registerClick();
+    } catch (err) {
+      /* לא חוסם את הקישור */
+    }
+  }
+  try {
+    document.addEventListener("click", onLinkPress, true);
+    document.addEventListener("auxclick", onLinkPress, true);
+    document.addEventListener("contextmenu", onLinkPress, true);
+  } catch (err) {
+    /* בלי האזנה אין פתק, והחתימה הרגילה ממשיכה לעבוד */
+  }
+
   // המשך בוואטסאפ (26.09.2026): אחרי שהטופס נקלט, הלקוח עובר
   // לוואטסאפ של נימני עם ההודעה כבר כתובה. ברגע שהוא לוחץ "שלח"
   // שם, המערכת מקבלת את הוואטסאפ שלו ויכולה לענות לו אוטומטית -
@@ -264,7 +349,7 @@
     if (payload.itemsList) lines.push("רשימת פריטים: " + payload.itemsList);
     return (
       "https://wa.me/" + BIZ_WA + "?text=" +
-      encodeURIComponent(lines.join("\n") + siteMark()));
+      encodeURIComponent(lines.join("\n") + siteMark() + tokenMark()));
   }
 
   // כפתור "המשך בוואטסאפ" ליד הודעת התודה - למקרה שהמעבר האוטומטי
@@ -302,7 +387,7 @@
         }
       }
       if (text.indexOf(MARK_SIG) !== -1) continue;
-      var marked = (text || DEFAULT_WA_TEXT) + siteMark();
+      var marked = (text || DEFAULT_WA_TEXT) + siteMark() + tokenMark();
       var base = href.replace(/[?&]text=[^&#]*/, "");
       if (base.indexOf("?") === -1) base = base.replace("&", "?");
       var sep = base.indexOf("?") === -1 ? "?" : "&";
@@ -448,6 +533,9 @@
         setStatus(form,
           "תודה! הפרטים התקבלו — ממשיכים בוואטסאפ, לחצו שם על שלח.");
         showWhatsappButton(form, waUrl);
+        // הפתק של מספר הלחיצה - למקרה שהוואטסאפ של הלקוח הוא מספר
+        // אחר מזה שבטופס, ונולד ממנו ליד נפרד
+        registerClick();
         // מעבר אוטומטי לוואטסאפ עם ההודעה המוכנה: בסלולר נפתחת
         // האפליקציה, במחשב וואטסאפ ווב
         setTimeout(function () {
